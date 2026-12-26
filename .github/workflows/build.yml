@@ -1,0 +1,360 @@
+name: Build Custom Caddy
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Run daily at 02:00 UTC to check for upstream updates
+    - cron: "0 2 * * *"
+  push:
+    branches: [ "main" ]
+    paths: [ "Dockerfile" ]
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-custom-caddy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream updates
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          CURRENT=$({ grep -m1 '^ARG CADDY_VERSION=' Dockerfile || true; } \
+            | cut -d= -f2 | awk '{print $1}' | tr -d "\"'\r")
+          if [ -z "$CURRENT" ]; then
+            echo "::error::Failed to parse ARG CADDY_VERSION from Dockerfile"
+            exit 1
+          fi
+
+          TARGET="$CURRENT"
+          CADDY_CHANGED="false"
+
+          # 1. Check latest upstream Caddy release (push events keep the version defined in Dockerfile)
+          if [ "$EVENT_NAME" != "push" ]; then
+            LATEST=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              https://api.github.com/repos/caddyserver/caddy/releases/latest \
+              | jq -r '.tag_name // empty' | sed 's/^v//') || true
+
+            if [ -z "$LATEST" ]; then
+              echo "::warning::Failed to fetch latest Caddy release; skipping Caddy version check"
+            elif [ "$LATEST" != "$CURRENT" ] \
+              && [ "$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | sort -V | tail -n1)" = "$LATEST" ]; then
+              if docker manifest inspect "caddy:${LATEST}-builder-alpine" 2>/dev/null \
+                  | jq -e '(.manifests // []) | any(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null \
+                && docker manifest inspect "caddy:${LATEST}-alpine" 2>/dev/null \
+                  | jq -e '(.manifests // []) | any(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null; then
+                TARGET="$LATEST"
+                CADDY_CHANGED="true"
+                echo "New Caddy release detected: ${CURRENT} -> ${TARGET}"
+              else
+                echo "Official linux/amd64 images for Caddy ${LATEST} are not yet available; deferring upgrade"
+              fi
+            else
+              echo "Caddy is already at the latest stable release (${CURRENT})"
+            fi
+          fi
+
+          # 2. Parse --with plugin declarations from Dockerfile and resolve upstream refs
+          LOCK_NEW="${RUNNER_TEMP}/plugins.lock.new"
+          LOCK_DIFF="${RUNNER_TEMP}/plugins.diff"
+          : > "$LOCK_NEW"
+          rm -f "$LOCK_DIFF"
+
+          PLUGINS=$({ grep -v '^[[:space:]]*#' Dockerfile || true; } \
+            | { grep -oE -- '--with([[:space:]]+|=)[^[:space:]\\]+' || true; } \
+            | sed -E 's/^--with([[:space:]]+|=)//; s/=.*//' \
+            | tr -d "\"'\r" | sort -u)
+
+          while IFS= read -r spec; do
+            [ -z "$spec" ] && continue
+            mod="${spec%@*}"
+            ref=""
+            [[ "$spec" == *"@"* ]] && ref="${spec#*@}"
+
+            if [[ "$mod" =~ ^github\.com/([^/]+)/([^/]+)(/.*)?$ ]]; then
+              repo_url="https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}.git"
+              subpath="${BASH_REMATCH[3]#/}"
+              subpath=$(printf '%s' "$subpath" | sed -E 's#(^|/)v[2-9][0-9]*$##')
+            else
+              echo "${spec}=untracked" >> "$LOCK_NEW"
+              continue
+            fi
+
+            if [ -n "$ref" ]; then
+              # Handle pinned commit hashes directly; resolve branches or tags via ls-remote
+              if [[ "$ref" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                ver="commit@${ref}"
+              else
+                sha=$(git ls-remote "$repo_url" "refs/heads/$ref" "refs/tags/$ref" | awk 'NR==1 {print $1}')
+                if [ -z "$sha" ]; then
+                  echo "::error::Failed to resolve upstream ref for ${spec}"
+                  exit 1
+                fi
+                ver="${ref}@${sha}"
+              fi
+            else
+              # Follow Go semantic import versioning: match vN.x.y for /vN modules, else v0/v1
+              if [[ "$mod" =~ /v([2-9][0-9]*)(/|$) ]]; then
+                major_re="v${BASH_REMATCH[1]}\."
+              else
+                major_re="v[01]\."
+              fi
+
+              tags_raw=$(git ls-remote --tags --refs "$repo_url")
+              all_tags=$(printf '%s\n' "$tags_raw" | awk '{print $2}' | sed 's|^refs/tags/||')
+
+              latest_tag=""
+              if [ -n "$subpath" ]; then
+                subpath_re="${subpath//./\\.}"
+                latest_tag=$(printf '%s\n' "$all_tags" \
+                  | { grep -E "^${subpath_re}/${major_re}[0-9]+(\.[0-9]+)?$" || true; } \
+                  | sort -V \
+                  | tail -n1)
+              fi
+              if [ -z "$latest_tag" ]; then
+                latest_tag=$(printf '%s\n' "$all_tags" \
+                  | { grep -E "^${major_re}[0-9]+(\.[0-9]+)?$" || true; } \
+                  | sort -V \
+                  | tail -n1)
+              fi
+
+              if [ -n "$latest_tag" ]; then
+                ver="$latest_tag"
+              else
+                head_sha=$(git ls-remote "$repo_url" HEAD | awk 'NR==1 {print $1}')
+                if [ -z "$head_sha" ]; then
+                  echo "::error::Failed to resolve default branch HEAD for ${spec}"
+                  exit 1
+                fi
+                ver="HEAD@${head_sha}"
+              fi
+            fi
+
+            echo "${spec}=${ver}" >> "$LOCK_NEW"
+          done <<< "$PLUGINS"
+
+          PLUGINS_CHANGED="false"
+          INITIAL_LOCK="false"
+          if [ ! -f plugins.lock ]; then
+            PLUGINS_CHANGED="true"
+            INITIAL_LOCK="true"
+            echo "plugins.lock not found; initializing lockfile"
+          elif ! cmp -s plugins.lock "$LOCK_NEW"; then
+            PLUGINS_CHANGED="true"
+            diff -u \
+              --label "plugins.lock (previous)" \
+              --label "plugins.lock (current)" \
+              plugins.lock "$LOCK_NEW" > "$LOCK_DIFF" || true
+            echo "Upstream plugin changes detected"
+          else
+            echo "All tracked plugins are up to date"
+          fi
+
+          # 3. Determine whether a build is required
+          SHOULD_BUILD="false"
+          if [ "$CADDY_CHANGED" = "true" ] || [ "$PLUGINS_CHANGED" = "true" ] \
+            || [ "$EVENT_NAME" = "push" ] \
+            || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          # 4. Generate immutable image/release tag: <caddy-version>-<YYYYMMDD> (auto-increment on same-day rebuilds)
+          BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
+          BASE_TAG="${TARGET}-${BUILD_DATE}"
+          TAG="$BASE_TAG"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            n=2
+            while git rev-parse -q --verify "refs/tags/${BASE_TAG}-${n}" >/dev/null 2>&1; do
+              n=$((n + 1))
+            done
+            TAG="${BASE_TAG}-${n}"
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            REASON="Dockerfile updated"
+          elif [ "$INITIAL_LOCK" = "true" ] && [ "$CADDY_CHANGED" = "true" ]; then
+            REASON="Initial build with Caddy upgraded (${CURRENT} -> ${TARGET})"
+          elif [ "$INITIAL_LOCK" = "true" ]; then
+            REASON="Initial build"
+          elif [ "$CADDY_CHANGED" = "true" ] && [ "$PLUGINS_CHANGED" = "true" ]; then
+            REASON="Caddy upgraded (${CURRENT} -> ${TARGET}) and upstream plugins updated"
+          elif [ "$CADDY_CHANGED" = "true" ]; then
+            REASON="Caddy upgraded (${CURRENT} -> ${TARGET})"
+          elif [ "$PLUGINS_CHANGED" = "true" ]; then
+            REASON="Upstream plugins updated"
+          else
+            REASON="Manual rebuild"
+          fi
+
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "version=${TARGET}"
+            echo "tag=${TAG}"
+            echo "image=ghcr.io/${OWNER}/caddy-custom"
+            echo "caddy_changed=${CADDY_CHANGED}"
+            echo "plugins_changed=${PLUGINS_CHANGED}"
+            echo "should_build=${SHOULD_BUILD}"
+            echo "reason=${REASON}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        if: steps.meta.outputs.should_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, verify, and push image
+        if: steps.meta.outputs.should_build == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          CADDY_VERSION: ${{ steps.meta.outputs.version }}
+          REASON: ${{ steps.meta.outputs.reason }}
+          REPO: ${{ github.repository }}
+        run: |
+          RELEASE_NOTES="${RUNNER_TEMP}/release_notes.md"
+          LOCK_DIFF="${RUNNER_TEMP}/plugins.diff"
+          REPOS_FILE="${RUNNER_TEMP}/repos.txt"
+          BUILD_INFO_FILE="${RUNNER_TEMP}/build_info.txt"
+
+          # Collect plugin repository prefixes for GONOPROXY (bypass proxy cache for plugins only)
+          { grep -v '^[[:space:]]*#' Dockerfile || true; } \
+            | { grep -oE -- '--with([[:space:]]+|=)[^[:space:]\\]+' || true; } \
+            | sed -E 's/^--with([[:space:]]+|=)//; s/=.*//; s/@.*//; s#^(github\.com/[^/]+/[^/]+).*#\1#' \
+            | tr -d "\"'\r" | sort -u > "$REPOS_FILE"
+          GONOPROXY_LIST=$(paste -sd, "$REPOS_FILE")
+
+          # Build image with fresh base layers and no cache
+          docker build --pull --no-cache \
+            --platform linux/amd64 \
+            --build-arg "CADDY_VERSION=${CADDY_VERSION}" \
+            --build-arg "GONOPROXY=${GONOPROXY_LIST}" \
+            --label "org.opencontainers.image.source=https://github.com/${REPO}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            -t "${IMAGE}:${TAG}" .
+
+          # Smoke-test the built binary and inspect runtime/module metadata before pushing
+          CADDY_VER=$(docker run --rm "${IMAGE}:${TAG}" caddy version | tail -n1 | awk '{print $1}')
+          docker run --rm "${IMAGE}:${TAG}" caddy build-info > "$BUILD_INFO_FILE"
+          GO_VER=$(awk '$1 == "go" {print $2; exit}' "$BUILD_INFO_FILE")
+          ALPINE_VER=$(docker run --rm --entrypoint cat "${IMAGE}:${TAG}" /etc/alpine-release | tr -d '\r')
+          NON_STD_MODULES=$(docker run --rm "${IMAGE}:${TAG}" caddy list-modules --skip-standard --versions --packages)
+
+          # Push image only after verification succeeds, then record its registry digest
+          docker push "${IMAGE}:${TAG}"
+          DIGEST=$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${TAG}" \
+            | awk -F'@' -v img="${IMAGE}" '$1 == img {print $2; exit}')
+          if [ -z "$DIGEST" ]; then
+            DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}' 2>/dev/null || echo "N/A")
+          fi
+
+          # Render GitHub Release notes
+          {
+            echo "### Build Information"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Tag** | \`${TAG}\` |"
+            echo "| **Digest** | \`${DIGEST}\` |"
+            echo "| **Platform** | \`linux/amd64\` |"
+            echo "| **Caddy** | \`${CADDY_VER}\` |"
+            echo "| **Runtime** | \`${GO_VER}\` / \`Alpine ${ALPINE_VER}\` |"
+            echo "| **Trigger** | ${REASON} |"
+            echo ""
+            echo "### Compiled Plugins"
+            echo ""
+            echo "| Module | Version |"
+            echo "| :--- | :--- |"
+            awk '
+              NR == FNR { if ($0 != "") repos[$0] = 1; next }
+              $1 == "dep" {
+                for (r in repos) {
+                  if ($2 == r || index($2, r "/") == 1) {
+                    printf "| `%s` | `%s` |\n", $2, $3
+                    break
+                  }
+                }
+              }
+            ' "$REPOS_FILE" "$BUILD_INFO_FILE" | sort -u
+
+            echo ""
+            echo "<details>"
+            echo "<summary>Non-standard Modules</summary>"
+            echo ""
+            echo '```text'
+            printf '%s\n' "$NON_STD_MODULES"
+            echo '```'
+            echo ""
+            echo "</details>"
+
+            if [ -s "$LOCK_DIFF" ]; then
+              echo ""
+              echo "<details>"
+              echo "<summary>Lockfile Diff</summary>"
+              echo ""
+              echo '```diff'
+              cat "$LOCK_DIFF"
+              echo '```'
+              echo ""
+              echo "</details>"
+            fi
+          } > "$RELEASE_NOTES"
+
+          cat "$RELEASE_NOTES" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit version updates
+        if: steps.meta.outputs.should_build == 'true' && (steps.meta.outputs.caddy_changed == 'true' || steps.meta.outputs.plugins_changed == 'true')
+        env:
+          CADDY_CHANGED: ${{ steps.meta.outputs.caddy_changed }}
+          PLUGINS_CHANGED: ${{ steps.meta.outputs.plugins_changed }}
+          CADDY_VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [ "$CADDY_CHANGED" = "true" ]; then
+            sed -i "s/^ARG CADDY_VERSION=.*/ARG CADDY_VERSION=${CADDY_VERSION}/" Dockerfile
+            git add Dockerfile
+          fi
+
+          if [ "$PLUGINS_CHANGED" = "true" ]; then
+            cp "${RUNNER_TEMP}/plugins.lock.new" plugins.lock
+            git add plugins.lock
+          fi
+
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore(release): publish ${TAG}"
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:${BRANCH}"
+          fi
+
+      - name: Create GitHub Release
+        if: steps.meta.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            --target "$(git rev-parse HEAD)" \
+            --title "$TAG" \
+            --notes-file "${RUNNER_TEMP}/release_notes.md"
