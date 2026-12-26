@@ -209,7 +209,7 @@ jobs:
           {
             echo "version=${TARGET}"
             echo "tag=${TAG}"
-            echo "image=ghcr.io/${OWNER}/caddy-custom"
+            echo "image=ghcr.io/${OWNER}/caddy"
             echo "caddy_changed=${CADDY_CHANGED}"
             echo "plugins_changed=${PLUGINS_CHANGED}"
             echo "should_build=${SHOULD_BUILD}"
