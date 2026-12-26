@@ -3,7 +3,7 @@ name: Build Custom Caddy
 on:
   workflow_dispatch:
   schedule:
-    # Run daily at 02:00 UTC (10:00 Asia/Shanghai) to check for upstream updates.
+    # Run daily at 02:00 UTC to check for upstream updates.
     - cron: "0 2 * * *"
   push:
     branches: [ "main" ]
@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
 
