@@ -1,6 +1,6 @@
 github.com/WeidiDeng/caddy-cloudflare-ip=HEAD@f53b62aa13cb7ad79c8b47aacc3f2f03989b67e5
 github.com/caddy-dns/cloudflare=v0.2.4
-github.com/hslatman/caddy-crowdsec-bouncer/appsec@main=main@04726e2be2347bb1ad61f2c35dcc6ff85f206bc9
-github.com/hslatman/caddy-crowdsec-bouncer/http@main=main@04726e2be2347bb1ad61f2c35dcc6ff85f206bc9
+github.com/hslatman/caddy-crowdsec-bouncer/appsec@main=main@ec110376565f7479ad6320c686ee87bf4c78081b
+github.com/hslatman/caddy-crowdsec-bouncer/http@main=main@ec110376565f7479ad6320c686ee87bf4c78081b
 github.com/mholt/caddy-ratelimit=v0.1.0
 github.com/porech/caddy-maxmind-geolocation=v1.0.3
